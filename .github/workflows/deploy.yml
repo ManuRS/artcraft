@@ -76,7 +76,7 @@ jobs:
             api_headers=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28"); \
             code="$(curl -sS -L --retry 2 --retry-delay 2 "${api_headers[@]}" -o "$RELEASE_DIR/$app.json" -w "%{http_code}" "$API/repos/$OWNER/$app/releases/latest" || true)"; \
             if [[ "$code" != "200" ]]; then rm -f "$RELEASE_DIR/$app.json"; \
-              if [[ "$code" != "404" ]]; then printf "Aviso: respuesta HTTP %s consultando %s.\\n" "${code:-desconocida}" "$app" >> "$LOG_FILE"; fi; \
+              if [[ "$code" != "404" ]]; then printf "Aviso: respuesta HTTP %s consultando %s.\n" "${code:-desconocida}" "$app" >> "$LOG_FILE"; fi; \
             fi' _ '{}' < "$REPOS_FILE"
 
           if [[ -s "$LOG_FILE" ]]; then cat "$LOG_FILE"; fi
@@ -222,11 +222,23 @@ jobs:
             ICON_HTML=""
             for ICON_EXT in png ico svg; do
               if [[ -f "public/icons/$APP.$ICON_EXT" ]]; then
-                ICON_HTML="<img class=\\"app-icon\\" src=\\"./icons/$APP.$ICON_EXT\\" alt=\\"\\" loading=\\"lazy\\">"
+                printf -v ICON_HTML '<img class="app-icon" src="./icons/%s.%s" alt="" loading="lazy">' "$APP" "$ICON_EXT"
                 break
               fi
             done
-            CARD="              <a class=\\"card\\" href=\\"./$APP/\\" data-app=\\"$APP\\">\\n                <div class=\\"card-head\\">\\n                  $ICON_HTML\\n                  <div class=\\"card-copy\\">\\n                    <div class=\\"title\\">$APP</div>\\n                    <div class=\\"desc\\">$DESC</div>\\n                  </div>\\n                </div>\\n                <div class=\\"meta\\">Versión $TAG · $RELEASE_DATE</div>\\n              </a>"
+            CARD="$(cat <<EOF_CARD
+          <a class="card" href="./$APP/" data-app="$APP">
+            <div class="card-head">
+              $ICON_HTML
+              <div class="card-copy">
+                <div class="title">$APP</div>
+                <div class="desc">$DESC</div>
+              </div>
+            </div>
+            <div class="meta">Versión $TAG · $RELEASE_DATE</div>
+          </a>
+          EOF_CARD
+          )"
             APP_CARDS["$APP"]="$CARD"
             INSTALLED=$((INSTALLED + 1))
             rm -rf temp app.zip
@@ -240,13 +252,13 @@ jobs:
             local app
             for app in "$@"; do
               if [[ -n "${APP_CARDS[$app]:-}" ]]; then
-                cards+="${APP_CARDS[$app]}"$'\\n'
+                cards+="${APP_CARDS[$app]}"$'\n'
               fi
             done
             if [[ -n "$cards" ]]; then
-              printf '    <section>\\n      <h2 class="category">%s</h2>\\n      <div class="grid">\\n' "$category" >> public/index.html
+              printf '    <section>\n      <h2 class="category">%s</h2>\n      <div class="grid">\n' "$category" >> public/index.html
               printf '%b' "$cards" >> public/index.html
-              printf '      </div>\\n    </section>\\n' >> public/index.html
+              printf '      </div>\n    </section>\n' >> public/index.html
             fi
           }
 
