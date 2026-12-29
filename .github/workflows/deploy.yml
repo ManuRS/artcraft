@@ -100,12 +100,15 @@ jobs:
               h1 { margin: 0; font-size: 1.7rem; }
               .updated { color: #8b949e; font-size: .85rem; }
               .category { margin: 30px 0 14px; font-size: 1.15rem; font-weight: 650; color: #c9d1d9; }
-              .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 14px; }
-              .card { min-width: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 12px; padding: 17px; background: #161b22; border: 1px solid #30363d; border-radius: 10px; text-decoration: none; color: inherit; transition: border-color .15s, transform .15s; }
-              .card:hover { border-color: #58a6ff; transform: translateY(-2px); }
+              .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); grid-auto-rows: 1fr; gap: 14px; align-items: stretch; }
+              .card { --app-accent: #58a6ff; min-width: 0; height: 100%; min-height: 124px; display: flex; flex-direction: column; justify-content: space-between; gap: 12px; padding: 15px 17px; background: linear-gradient(110deg, color-mix(in srgb, var(--app-accent) 8%, #161b22), #161b22 58%); border: 1px solid #30363d; border-left: 3px solid var(--app-accent); border-radius: 10px; text-decoration: none; color: inherit; transition: border-color .15s, transform .15s, background .15s; }
+              .card:hover { border-color: var(--app-accent); transform: translateY(-2px); }
+              .card-head { display: flex; align-items: center; gap: 11px; min-width: 0; }
+              .app-icon { width: 38px; height: 38px; flex: 0 0 38px; object-fit: contain; border-radius: 8px; }
+              .card-copy { min-width: 0; }
               .title { font-size: 1.08rem; font-weight: 650; text-transform: capitalize; color: #f0f6fc; margin-bottom: 5px; }
               .desc { font-size: .9rem; color: #a1aab5; line-height: 1.4; }
-              .meta { font-size: .7rem; color: #778391; align-self: flex-start; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+              .meta { font-size: .68rem; color: #778391; align-self: flex-start; margin-top: auto; padding-top: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
               @media (max-width: 520px) { body { margin-top: 28px; padding: 0 15px; } .grid { grid-template-columns: 1fr; } }
             </style>
           </head>
@@ -117,13 +120,9 @@ jobs:
           EOF_HTML
 
           INSTALLED=0
-          declare -A CATEGORY_CARDS=()
-          declare -A CATEGORY_COUNTS=()
-          CATEGORY_ORDER=(
-            "Documentos y edición"
-            "Creación avanzada"
-            "Otros"
-          )
+          declare -A APP_CARDS=()
+          DOCUMENTS_ORDER=(wordcraft gridcraft deckcraft pdfcraft photocraft lightcraft filmcraft soundcraft)
+          ADVANCED_ORDER=(effectcraft anicraft vectorcraft designcraft figcraft cadcraft texturecraft materialcraft)
 
           # 3. Procesar solo releases que contengan el ZIP web esperado.
           while IFS= read -r APP; do
@@ -199,6 +198,19 @@ jobs:
             mkdir -p "public/$APP"
             cp -a "$APP_ROOT"/. "public/$APP/"
 
+            # Icono oficial: misma convención de ruta en los repositorios ArtCraft.
+            # Si no existe, se intenta reutilizar un favicon incluido en el ZIP web.
+            mkdir -p public/icons
+            ICON_URL="https://raw.githubusercontent.com/$OWNER/$APP/main/assets/app-icon/hicolor/128x128/apps/ai.storyteller.$APP.png"
+            if ! curl -fsSL --retry 1 "$ICON_URL" -o "public/icons/$APP.png"; then
+              rm -f "public/icons/$APP.png"
+              ICON_FILE="$(find "$APP_ROOT" -type f \( -iname 'favicon.png' -o -iname 'favicon.ico' -o -iname 'favicon.svg' -o -iname 'apple-touch-icon.png' -o -iname 'icon-192.png' \) -print -quit)"
+              if [[ -n "$ICON_FILE" ]]; then
+                ICON_EXT="${ICON_FILE##*.}"
+                cp "$ICON_FILE" "public/icons/$APP.$ICON_EXT"
+              fi
+            fi
+
             # Corregir rutas absolutas habituales en el documento principal.
             sed -i \
               -e 's|src="/|src="./|g' \
@@ -207,23 +219,87 @@ jobs:
               -e "s|href='/|href='./|g" \
               "public/$APP/index.html"
 
-            CARD="              <a class=\"card\" href=\"./$APP/\">\n                <div>\n                  <div class=\"title\">$APP</div>\n                  <div class=\"desc\">$DESC</div>\n                </div>\n                <div class=\"meta\">Versión $TAG · $RELEASE_DATE</div>\n              </a>"
-            CATEGORY_CARDS["$CATEGORY"]+="$CARD"$'\n'
-            CATEGORY_COUNTS["$CATEGORY"]=$(( ${CATEGORY_COUNTS["$CATEGORY"]:-0} + 1 ))
+            ICON_HTML=""
+            for ICON_EXT in png ico svg; do
+              if [[ -f "public/icons/$APP.$ICON_EXT" ]]; then
+                ICON_HTML="<img class=\\"app-icon\\" src=\\"./icons/$APP.$ICON_EXT\\" alt=\\"\\" loading=\\"lazy\\">"
+                break
+              fi
+            done
+            CARD="              <a class=\\"card\\" href=\\"./$APP/\\" data-app=\\"$APP\\">\\n                <div class=\\"card-head\\">\\n                  $ICON_HTML\\n                  <div class=\\"card-copy\\">\\n                    <div class=\\"title\\">$APP</div>\\n                    <div class=\\"desc\\">$DESC</div>\\n                  </div>\\n                </div>\\n                <div class=\\"meta\\">Versión $TAG · $RELEASE_DATE</div>\\n              </a>"
+            APP_CARDS["$APP"]="$CARD"
             INSTALLED=$((INSTALLED + 1))
             rm -rf temp app.zip
           done < "$REPOS_FILE"
 
-          # 4. Renderizar secciones en el orden de categorías acordado.
-          for CATEGORY in "${CATEGORY_ORDER[@]}"; do
-            if (( ${CATEGORY_COUNTS["$CATEGORY"]:-0} > 0 )); then
-              printf '    <section>\n      <h2 class="category">%s</h2>\n      <div class="grid">\n' "$CATEGORY" >> public/index.html
-              printf '%b' "${CATEGORY_CARDS[$CATEGORY]}" >> public/index.html
-              printf '      </div>\n    </section>\n' >> public/index.html
+          # 4. Renderizar categorías y aplicaciones en el orden solicitado.
+          render_category() {
+            local category="$1"
+            shift
+            local cards=""
+            local app
+            for app in "$@"; do
+              if [[ -n "${APP_CARDS[$app]:-}" ]]; then
+                cards+="${APP_CARDS[$app]}"$'\\n'
+              fi
+            done
+            if [[ -n "$cards" ]]; then
+              printf '    <section>\\n      <h2 class="category">%s</h2>\\n      <div class="grid">\\n' "$category" >> public/index.html
+              printf '%b' "$cards" >> public/index.html
+              printf '      </div>\\n    </section>\\n' >> public/index.html
             fi
-          done
+          }
+
+          render_category "Documentos y edición" "${DOCUMENTS_ORDER[@]}"
+          render_category "Creación avanzada" "${ADVANCED_ORDER[@]}"
+
+          # Todo proyecto nuevo o no clasificado aparece automáticamente en Otros.
+          OTHER_APPS=()
+          while IFS= read -r APP; do
+            [[ -n "$APP" ]] || continue
+            if [[ -n "${APP_CARDS[$APP]:-}" && "$APP" != "craft-anything" ]] &&
+               [[ ! " ${DOCUMENTS_ORDER[*]} ${ADVANCED_ORDER[*]} " =~ " $APP " ]]; then
+              OTHER_APPS+=("$APP")
+            fi
+          done < "$REPOS_FILE"
+          if [[ -n "${APP_CARDS[craft-anything]:-}" ]]; then OTHER_APPS=(craft-anything "${OTHER_APPS[@]}"); fi
+          if (( ${#OTHER_APPS[@]} > 0 )); then
+            render_category "Otros" "${OTHER_APPS[@]}"
+          fi
 
           cat >> public/index.html <<'EOF_HTML'
+          <script>
+            // Obtiene un color de acento aproximado del propio icono de cada aplicación.
+            document.querySelectorAll('.card').forEach(card => {
+              const icon = card.querySelector('.app-icon');
+              if (!icon) return;
+              const applyAccent = () => {
+                try {
+                  const canvas = document.createElement('canvas');
+                  canvas.width = canvas.height = 24;
+                  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                  ctx.drawImage(icon, 0, 0, 24, 24);
+                  const pixels = ctx.getImageData(0, 0, 24, 24).data;
+                  let r = 0, g = 0, b = 0, count = 0;
+                  for (let i = 0; i < pixels.length; i += 4) {
+                    const alpha = pixels[i + 3] / 255;
+                    const max = Math.max(pixels[i], pixels[i + 1], pixels[i + 2]);
+                    const min = Math.min(pixels[i], pixels[i + 1], pixels[i + 2]);
+                    const saturation = max === 0 ? 0 : (max - min) / max;
+                    if (alpha > 0.5 && saturation > 0.22 && max > 65) {
+                      r += pixels[i]; g += pixels[i + 1]; b += pixels[i + 2]; count++;
+                    }
+                  }
+                  if (count) {
+                    card.style.setProperty('--app-accent',
+                      `rgb(${Math.round(r / count)}, ${Math.round(g / count)}, ${Math.round(b / count)})`);
+                  }
+                } catch (_) { /* Si el icono no permite lectura, se conserva el acento azul. */ }
+              };
+              if (icon.complete && icon.naturalWidth) applyAccent();
+              else icon.addEventListener('load', applyAccent, { once: true });
+            });
+          </script>
           </body>
           </html>
           EOF_HTML
