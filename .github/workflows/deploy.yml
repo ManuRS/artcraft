@@ -2,8 +2,8 @@ name: Desplegar Suite ArtCraft
 
 on:
   schedule:
-    # Domingo a las 04:00 UTC (05:00 en invierno / 06:00 en verano en España)
-    - cron: '0 4 * * 0'
+    # Domingo a las 03:30 UTC (04:30 en invierno / 05:30 en verano en España)
+    - cron: '30 3 * * 0'
   workflow_dispatch:
 
 permissions:
@@ -14,12 +14,13 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: Descargar suite y generar lanzador
+      - name: Escanear repositorios, descargar aplicaciones y generar lanzador
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -28,61 +29,84 @@ jobs:
 
           API="https://api.github.com"
           OWNER="storytold"
-          mkdir -p public
+          WORK_DIR="$(mktemp -d)"
+          REPOS_FILE="$WORK_DIR/repos.txt"
+          RELEASE_DIR="$WORK_DIR/releases"
+          LOG_FILE="$WORK_DIR/scan.log"
+          mkdir -p public "$RELEASE_DIR"
+          trap 'rm -rf "$WORK_DIR" temp app.zip' EXIT
 
-          # Obtener todos los repositorios públicos de la organización.
-          # Se pagina para no depender del límite de 100 repositorios.
-          REPOS_FILE="$(mktemp)"
+          api_headers=(
+            -H "Authorization: Bearer $GH_TOKEN"
+            -H "Accept: application/vnd.github+json"
+            -H "X-GitHub-Api-Version: 2022-11-28"
+          )
+
+          # 1. Escanear TODOS los repositorios públicos, con paginación.
           PAGE=1
-
           while true; do
             echo "Consultando repositorios (página $PAGE)..."
-            RESPONSE="$(curl -fsSL \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
+            RESPONSE="$(curl -fsSL --retry 3 --retry-delay 2 "${api_headers[@]}" \
               "$API/orgs/$OWNER/repos?type=public&per_page=100&page=$PAGE")"
 
-            if ! jq -e 'type == "array"' >/dev/null <<< "$RESPONSE"; then
-              echo "Error: la API de GitHub no ha devuelto una lista JSON de repositorios." >&2
+            jq -e 'type == "array"' >/dev/null <<< "$RESPONSE" || {
+              echo "Error: la API no ha devuelto una lista JSON de repositorios." >&2
               exit 1
-            fi
+            }
 
             COUNT="$(jq 'length' <<< "$RESPONSE")"
             jq -r '.[].name' <<< "$RESPONSE" >> "$REPOS_FILE"
-
-            if (( COUNT < 100 )); then
-              break
-            fi
+            (( COUNT < 100 )) && break
             PAGE=$((PAGE + 1))
           done
 
-          if [[ ! -s "$REPOS_FILE" ]]; then
+          TOTAL_REPOS="$(wc -l < "$REPOS_FILE" | tr -d ' ')"
+          if (( TOTAL_REPOS == 0 )); then
             echo "Error: no se han encontrado repositorios públicos en $OWNER." >&2
             exit 1
           fi
+          echo "Repositorios encontrados: $TOTAL_REPOS"
 
-          SYNC_DATE="$(date -u +'%Y-%m-%d')"
+          # 2. Consultar las releases en paralelo (8 peticiones simultáneas).
+          # Se siguen revisando todos los repositorios; solo se reduce el tiempo de espera.
+          export API OWNER GH_TOKEN RELEASE_DIR LOG_FILE
+          # xargs limita la concurrencia y evita lanzar 98 procesos a la vez.
+          xargs -r -P 8 -I '{}' bash -c ' \
+            app="$1"; \
+            api_headers=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28"); \
+            code="$(curl -sS -L --retry 2 --retry-delay 2 "${api_headers[@]}" -o "$RELEASE_DIR/$app.json" -w "%{http_code}" "$API/repos/$OWNER/$app/releases/latest" || true)"; \
+            if [[ "$code" != "200" ]]; then rm -f "$RELEASE_DIR/$app.json"; \
+              if [[ "$code" != "404" ]]; then printf "Aviso: respuesta HTTP %s consultando %s.\\n" "${code:-desconocida}" "$app" >> "$LOG_FILE"; fi; \
+            fi' _ '{}' < "$REPOS_FILE"
 
-          cat > public/index.html <<EOF
+          if [[ -s "$LOG_FILE" ]]; then cat "$LOG_FILE"; fi
+
+          # Fecha local española y fechas de publicación en formato dd/mm/yyyy.
+          SYNC_DATE="$(TZ=Europe/Madrid date +'%d/%m/%Y')"
+
+          cat > public/index.html <<EOF_HTML
           <!DOCTYPE html>
           <html lang="es">
           <head>
             <meta charset="UTF-8">
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <meta name="theme-color" content="#0d1117">
             <title>Suite ArtCraft</title>
             <style>
               :root { color-scheme: dark; }
-              body { font-family: system-ui, -apple-system, sans-serif; max-width: 960px; margin: 48px auto; padding: 0 24px; background: #0d1117; color: #e6edf3; }
-              header { border-bottom: 1px solid #30363d; padding-bottom: 16px; margin-bottom: 28px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
-              h1 { margin: 0; font-size: 1.6rem; }
-              .updated { color: #8b949e; font-size: 0.85rem; }
-              .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
-              .card { display: flex; flex-direction: column; justify-content: space-between; padding: 18px; background: #161b22; border: 1px solid #30363d; border-radius: 10px; text-decoration: none; color: inherit; transition: border-color 0.15s, transform 0.15s; }
+              * { box-sizing: border-box; }
+              body { font-family: system-ui, -apple-system, sans-serif; max-width: 1080px; margin: 42px auto; padding: 0 22px; background: #0d1117; color: #e6edf3; }
+              header { border-bottom: 1px solid #30363d; padding-bottom: 18px; margin-bottom: 30px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+              h1 { margin: 0; font-size: 1.7rem; }
+              .updated { color: #8b949e; font-size: .85rem; }
+              .category { margin: 30px 0 14px; font-size: 1.15rem; font-weight: 650; color: #c9d1d9; }
+              .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 14px; }
+              .card { min-width: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 12px; padding: 17px; background: #161b22; border: 1px solid #30363d; border-radius: 10px; text-decoration: none; color: inherit; transition: border-color .15s, transform .15s; }
               .card:hover { border-color: #58a6ff; transform: translateY(-2px); }
-              .title { font-size: 1.15rem; font-weight: 600; text-transform: capitalize; color: #f0f6fc; margin-bottom: 6px; }
-              .desc { font-size: 0.9rem; color: #8b949e; line-height: 1.4; margin-bottom: 16px; }
-              .meta { font-size: 0.78rem; color: #58a6ff; background: rgba(56, 139, 253, 0.1); border: 1px solid rgba(56, 139, 253, 0.25); padding: 4px 8px; border-radius: 6px; align-self: flex-start; font-family: ui-monospace, monospace; }
+              .title { font-size: 1.08rem; font-weight: 650; text-transform: capitalize; color: #f0f6fc; margin-bottom: 5px; }
+              .desc { font-size: .9rem; color: #a1aab5; line-height: 1.4; }
+              .meta { font-size: .7rem; color: #778391; align-self: flex-start; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+              @media (max-width: 520px) { body { margin-top: 28px; padding: 0 15px; } .grid { grid-template-columns: 1fr; } }
             </style>
           </head>
           <body>
@@ -90,107 +114,121 @@ jobs:
               <h1>Suite ArtCraft</h1>
               <span class="updated">Sincronizado el $SYNC_DATE</span>
             </header>
-            <div class="grid">
-          EOF
+          EOF_HTML
 
           INSTALLED=0
+          declare -A CATEGORY_CARDS=()
+          declare -A CATEGORY_COUNTS=()
+          CATEGORY_ORDER=(
+            "Documentos y edición"
+            "Creación avanzada"
+            "Otros"
+          )
 
+          # 3. Procesar solo releases que contengan el ZIP web esperado.
           while IFS= read -r APP; do
             [[ -n "$APP" ]] || continue
+            RELEASE_JSON="$RELEASE_DIR/$APP.json"
+            [[ -s "$RELEASE_JSON" ]] || continue
 
-            # Algunos repositorios pueden no tener todavía ninguna release.
-            if ! RELEASE_JSON="$(curl -fsSL \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "$API/repos/$OWNER/$APP/releases/latest")"; then
-              echo "Sin release publicada para $APP; se omite."
+            if ! jq -e 'type == "object" and (.assets | type == "array")' "$RELEASE_JSON" >/dev/null; then
+              echo "Respuesta de release no válida para $APP; se omite."
               continue
             fi
 
             URL="$(jq -r --arg prefix "${APP}-web-" \
               '[.assets[]? | select(.name | startswith($prefix) and endswith(".zip"))][0].browser_download_url // empty' \
-              <<< "$RELEASE_JSON")"
+              "$RELEASE_JSON")"
+            [[ -n "$URL" && "$URL" != "null" ]] || continue
 
-            if [[ -z "$URL" || "$URL" == "null" ]]; then
-              echo "No se ha encontrado un ZIP ${APP}-web-*.zip para $APP; se omite."
-              continue
+            TAG="$(jq -r '.tag_name // "v?"' "$RELEASE_JSON")"
+            PUBLISHED_AT="$(jq -r '.published_at // empty' "$RELEASE_JSON")"
+            if [[ -n "$PUBLISHED_AT" ]]; then
+              RELEASE_DATE="$(date -u -d "$PUBLISHED_AT" +'%d/%m/%Y' 2>/dev/null || echo 'Fecha desconocida')"
+            else
+              RELEASE_DATE="Fecha desconocida"
             fi
 
-            TAG="$(jq -r '.tag_name // "v?"' <<< "$RELEASE_JSON")"
-            DATE="$(jq -r '.published_at // ""' <<< "$RELEASE_JSON" | cut -d'T' -f1)"
-
+            CATEGORY="Otros"
+            DESC="Aplicación web de ArtCraft"
             case "$APP" in
-              pdfcraft) DESC="Editor de documentos PDF" ;;
-              photocraft) DESC="Edición y retoque fotográfico" ;;
-              vectorcraft) DESC="Ilustración y diseño vectorial" ;;
-              lightcraft) DESC="Revelado RAW y gestión de fotos" ;;
-              figcraft) DESC="Diseño de interfaces y prototipado" ;;
-              designcraft) DESC="Maquetación editorial y publicaciones" ;;
-              wordcraft) DESC="Procesador de textos" ;;
-              gridcraft) DESC="Hojas de cálculo y tablas" ;;
-              deckcraft) DESC="Creación de presentaciones" ;;
-              cadcraft) DESC="Diseño asistido CAD 2D y 3D" ;;
-              effectcraft) DESC="Gráficos en movimiento y efectos visuales" ;;
-              anicraft) DESC="Animación 2D cuadro a cuadro" ;;
-              texturecraft) DESC="Pintura de texturas para modelos 3D" ;;
-              materialcraft) DESC="Creación de materiales procedurales" ;;
-              soundcraft) DESC="Edición y mezcla de audio" ;;
-              craft-anything) DESC="Utilidad creativa multipropósito" ;;
-              *) DESC="Aplicación web de ArtCraft" ;;
+              wordcraft) CATEGORY="Documentos y edición"; DESC="Procesador de textos" ;;
+              gridcraft) CATEGORY="Documentos y edición"; DESC="Hojas de cálculo y tablas" ;;
+              deckcraft) CATEGORY="Documentos y edición"; DESC="Creación de presentaciones" ;;
+              pdfcraft) CATEGORY="Documentos y edición"; DESC="Editor de documentos PDF" ;;
+              photocraft) CATEGORY="Documentos y edición"; DESC="Edición y retoque fotográfico" ;;
+              lightcraft) CATEGORY="Documentos y edición"; DESC="Revelado RAW y gestión de fotografías" ;;
+              filmcraft) CATEGORY="Documentos y edición"; DESC="Editor de video" ;;
+              soundcraft) CATEGORY="Documentos y edición"; DESC="Edición y mezcla de audio" ;;
+
+              effectcraft) CATEGORY="Creación avanzada"; DESC="Gráficos en movimiento y efectos visuales" ;;
+              anicraft) CATEGORY="Creación avanzada"; DESC="Animación 2D cuadro a cuadro" ;;
+              vectorcraft) CATEGORY="Creación avanzada"; DESC="Ilustración y diseño vectorial" ;;
+              designcraft) CATEGORY="Creación avanzada"; DESC="Maquetación editorial y publicaciones" ;;
+              figcraft) CATEGORY="Creación avanzada"; DESC="Diseño de interfaces y prototipado" ;;
+              cadcraft) CATEGORY="Creación avanzada"; DESC="Diseño asistido CAD 2D y 3D" ;;
+              texturecraft) CATEGORY="Creación avanzada"; DESC="Pintura de texturas para modelos 3D" ;;
+              materialcraft) CATEGORY="Creación avanzada"; DESC="Creación de materiales procedurales" ;;
+
+              craft-anything) CATEGORY="Otros"; DESC="Utilidad creativa multipropósito" ;;
             esac
 
-            echo "Instalando $APP ($TAG - $DATE)..."
+            echo "Descargando $APP ($TAG)..."
             rm -rf temp app.zip
-            mkdir -p temp "public/$APP"
-
-            curl -fL --retry 3 --retry-delay 2 "$URL" -o app.zip
-            unzip -tq app.zip
+            mkdir -p temp
+            if ! curl -fLsS --retry 3 --retry-delay 2 "$URL" -o app.zip; then
+              echo "Error descargando $APP; se omite." >&2
+              rm -rf temp app.zip
+              continue
+            fi
+            if ! unzip -tq app.zip >/dev/null 2>&1; then
+              echo "El ZIP de $APP está dañado; se omite." >&2
+              rm -rf temp app.zip
+              continue
+            fi
             unzip -q app.zip -d temp
 
-            # Localizar index.html tanto en la raíz como dentro de una carpeta contenedora.
             INDEX_FILE="$(find temp -type f -name index.html -print -quit)"
             if [[ -z "$INDEX_FILE" ]]; then
-              echo "El ZIP de $APP no contiene index.html; se omite." >&2
-              rm -rf "public/$APP" temp app.zip
+              echo "El ZIP de $APP no contiene index.html; se omite."
+              rm -rf temp app.zip
               continue
             fi
 
             APP_ROOT="${INDEX_FILE%/index.html}"
+            mkdir -p "public/$APP"
             cp -a "$APP_ROOT"/. "public/$APP/"
 
-            # Adaptar referencias absolutas habituales al subdirectorio de GitHub Pages.
-            if [[ -f "public/$APP/index.html" ]]; then
-              sed -i \
-                -e 's|src="/|src="./|g' \
-                -e "s|src='/|src='./|g" \
-                -e 's|href="/|href="./|g' \
-                -e "s|href='/|href='./|g" \
-                "public/$APP/index.html"
-            else
-              echo "No se ha podido copiar el index.html de $APP; se omite." >&2
-              rm -rf "public/$APP" temp app.zip
-              continue
-            fi
+            # Corregir rutas absolutas habituales en el documento principal.
+            sed -i \
+              -e 's|src="/|src="./|g' \
+              -e "s|src='/|src='./|g" \
+              -e 's|href="/|href="./|g' \
+              -e "s|href='/|href='./|g" \
+              "public/$APP/index.html"
 
-            cat >> public/index.html <<EOF
-              <a class="card" href="./$APP/">
-                <div>
-                  <div class="title">$APP</div>
-                  <div class="desc">$DESC</div>
-                </div>
-                <div class="meta">$TAG · $DATE</div>
-              </a>
-          EOF
-
+            CARD="              <a class=\"card\" href=\"./$APP/\">\n                <div>\n                  <div class=\"title\">$APP</div>\n                  <div class=\"desc\">$DESC</div>\n                </div>\n                <div class=\"meta\">Versión $TAG · $RELEASE_DATE</div>\n              </a>"
+            CATEGORY_CARDS["$CATEGORY"]+="$CARD"$'\n'
+            CATEGORY_COUNTS["$CATEGORY"]=$(( ${CATEGORY_COUNTS["$CATEGORY"]:-0} + 1 ))
             INSTALLED=$((INSTALLED + 1))
             rm -rf temp app.zip
           done < "$REPOS_FILE"
 
-          rm -f "$REPOS_FILE"
-          echo "</div></body></html>" >> public/index.html
-          echo "Aplicaciones instaladas: $INSTALLED"
+          # 4. Renderizar secciones en el orden de categorías acordado.
+          for CATEGORY in "${CATEGORY_ORDER[@]}"; do
+            if (( ${CATEGORY_COUNTS["$CATEGORY"]:-0} > 0 )); then
+              printf '    <section>\n      <h2 class="category">%s</h2>\n      <div class="grid">\n' "$CATEGORY" >> public/index.html
+              printf '%b' "${CATEGORY_CARDS[$CATEGORY]}" >> public/index.html
+              printf '      </div>\n    </section>\n' >> public/index.html
+            fi
+          done
 
+          cat >> public/index.html <<'EOF_HTML'
+          </body>
+          </html>
+          EOF_HTML
+
+          echo "Escaneo completado: $TOTAL_REPOS repositorios revisados; $INSTALLED aplicaciones instaladas."
           if (( INSTALLED == 0 )); then
             echo "Aviso: no se ha instalado ninguna aplicación. Revisa las releases y los nombres de sus ZIP." >&2
           fi
