@@ -2,7 +2,7 @@ name: Desplegar Suite ArtCraft
 
 on:
   schedule:
-    # Madrugada del sábado al domingo (05:00 CET / 04:00 UTC)
+    # Domingo a las 04:00 UTC (05:00 en invierno / 06:00 en verano en España)
     - cron: '0 4 * * 0'
   workflow_dispatch:
 
@@ -17,19 +17,54 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+
     steps:
       - name: Descargar suite y generar lanzador
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
+          set -Eeuo pipefail
+
+          API="https://api.github.com"
+          OWNER="storytold"
           mkdir -p public
-          API="https://github.com"
 
-          # Obtener todos los repositorios públicos de storytold
-          APPS=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
-            "$API/orgs/storytold/repos?per_page=100" | jq -r '.[].name')
+          # Obtener todos los repositorios públicos de la organización.
+          # Se pagina para no depender del límite de 100 repositorios.
+          REPOS_FILE="$(mktemp)"
+          PAGE=1
 
-          cat << 'EOF' > public/index.html
+          while true; do
+            echo "Consultando repositorios (página $PAGE)..."
+            RESPONSE="$(curl -fsSL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$API/orgs/$OWNER/repos?type=public&per_page=100&page=$PAGE")"
+
+            if ! jq -e 'type == "array"' >/dev/null <<< "$RESPONSE"; then
+              echo "Error: la API de GitHub no ha devuelto una lista JSON de repositorios." >&2
+              exit 1
+            fi
+
+            COUNT="$(jq 'length' <<< "$RESPONSE")"
+            jq -r '.[].name' <<< "$RESPONSE" >> "$REPOS_FILE"
+
+            if (( COUNT < 100 )); then
+              break
+            fi
+            PAGE=$((PAGE + 1))
+          done
+
+          if [[ ! -s "$REPOS_FILE" ]]; then
+            echo "Error: no se han encontrado repositorios públicos en $OWNER." >&2
+            exit 1
+          fi
+
+          SYNC_DATE="$(date -u +'%Y-%m-%d')"
+
+          cat > public/index.html <<EOF
           <!DOCTYPE html>
           <html lang="es">
           <head>
@@ -53,58 +88,92 @@ jobs:
           <body>
             <header>
               <h1>Suite ArtCraft</h1>
-              <span class="updated">Sincronizado el $(date -u +'%Y-%m-%d')</span>
+              <span class="updated">Sincronizado el $SYNC_DATE</span>
             </header>
             <div class="grid">
           EOF
 
-          # Sustituir placeholder de fecha en la cabecera
-          sed -i "s|\$(date -u +'%Y-%m-%d')|$(date -u +'%Y-%m-%d')|g" public/index.html
+          INSTALLED=0
 
-          for APP in $APPS; do
-            RELEASE_JSON=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
-              "$API/repos/storytold/${APP}/releases/latest")
+          while IFS= read -r APP; do
+            [[ -n "$APP" ]] || continue
 
-            URL=$(echo "$RELEASE_JSON" | jq -r --arg app "$APP" '.assets[]? | select(.name | test($app + "-web-.*\\.zip$")) | .browser_download_url' | head -n 1)
+            # Algunos repositorios pueden no tener todavía ninguna release.
+            if ! RELEASE_JSON="$(curl -fsSL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$API/repos/$OWNER/$APP/releases/latest")"; then
+              echo "Sin release publicada para $APP; se omite."
+              continue
+            fi
 
-            if [ -n "$URL" ] && [ "$URL" != "null" ]; then
-              TAG=$(echo "$RELEASE_JSON" | jq -r '.tag_name // "v?"')
-              DATE=$(echo "$RELEASE_JSON" | jq -r '.published_at // ""' | cut -d'T' -f1)
+            URL="$(jq -r --arg prefix "${APP}-web-" \
+              '[.assets[]? | select(.name | startswith($prefix) and endswith(".zip"))][0].browser_download_url // empty' \
+              <<< "$RELEASE_JSON")"
 
-              case "$APP" in
-                pdfcraft) DESC="Editor de documentos PDF" ;;
-                photocraft) DESC="Edición y retoque fotográfico" ;;
-                vectorcraft) DESC="Ilustración y diseño vectorial" ;;
-                lightcraft) DESC="Revelado RAW y gestión de fotos" ;;
-                figcraft) DESC="Diseño de interfaces y prototipado" ;;
-                designcraft) DESC="Maquetación editorial y publicaciones" ;;
-                wordcraft) DESC="Procesador de textos" ;;
-                gridcraft) DESC="Hojas de cálculo y tablas" ;;
-                deckcraft) DESC="Creación de presentaciones" ;;
-                cadcraft) DESC="Diseño asistido CAD 2D y 3D" ;;
-                effectcraft) DESC="Gráficos en movimiento y efectos visuales" ;;
-                anicraft) DESC="Animación 2D cuadro a cuadro" ;;
-                texturecraft) DESC="Pintura de texturas para modelos 3D" ;;
-                materialcraft) DESC="Creación de materiales procedurales" ;;
-                soundcraft) DESC="Edición y mezcla de audio" ;;
-                craft-anything) DESC="Utilidad creativa multipropósito" ;;
-                *) DESC="Aplicación web de ArtCraft" ;;
-              esac
+            if [[ -z "$URL" || "$URL" == "null" ]]; then
+              echo "No se ha encontrado un ZIP ${APP}-web-*.zip para $APP; se omite."
+              continue
+            fi
 
-              echo "Instalando $APP ($TAG - $DATE)..."
-              rm -rf temp && mkdir -p temp "public/$APP"
-              curl -sL "$URL" -o app.zip
-              unzip -q app.zip -d temp
+            TAG="$(jq -r '.tag_name // "v?"' <<< "$RELEASE_JSON")"
+            DATE="$(jq -r '.published_at // ""' <<< "$RELEASE_JSON" | cut -d'T' -f1)"
 
-              if [ -f temp/index.html ]; then
-                mv temp/* "public/$APP/"
-              else
-                mv temp/*/* "public/$APP/"
-              fi
+            case "$APP" in
+              pdfcraft) DESC="Editor de documentos PDF" ;;
+              photocraft) DESC="Edición y retoque fotográfico" ;;
+              vectorcraft) DESC="Ilustración y diseño vectorial" ;;
+              lightcraft) DESC="Revelado RAW y gestión de fotos" ;;
+              figcraft) DESC="Diseño de interfaces y prototipado" ;;
+              designcraft) DESC="Maquetación editorial y publicaciones" ;;
+              wordcraft) DESC="Procesador de textos" ;;
+              gridcraft) DESC="Hojas de cálculo y tablas" ;;
+              deckcraft) DESC="Creación de presentaciones" ;;
+              cadcraft) DESC="Diseño asistido CAD 2D y 3D" ;;
+              effectcraft) DESC="Gráficos en movimiento y efectos visuales" ;;
+              anicraft) DESC="Animación 2D cuadro a cuadro" ;;
+              texturecraft) DESC="Pintura de texturas para modelos 3D" ;;
+              materialcraft) DESC="Creación de materiales procedurales" ;;
+              soundcraft) DESC="Edición y mezcla de audio" ;;
+              craft-anything) DESC="Utilidad creativa multipropósito" ;;
+              *) DESC="Aplicación web de ArtCraft" ;;
+            esac
 
-              sed -i 's|src="/|src="./|g; s|href="/|href="./|g' "public/$APP/index.html"
+            echo "Instalando $APP ($TAG - $DATE)..."
+            rm -rf temp app.zip
+            mkdir -p temp "public/$APP"
 
-              cat << EOF >> public/index.html
+            curl -fL --retry 3 --retry-delay 2 "$URL" -o app.zip
+            unzip -tq app.zip
+            unzip -q app.zip -d temp
+
+            # Localizar index.html tanto en la raíz como dentro de una carpeta contenedora.
+            INDEX_FILE="$(find temp -type f -name index.html -print -quit)"
+            if [[ -z "$INDEX_FILE" ]]; then
+              echo "El ZIP de $APP no contiene index.html; se omite." >&2
+              rm -rf "public/$APP" temp app.zip
+              continue
+            fi
+
+            APP_ROOT="${INDEX_FILE%/index.html}"
+            cp -a "$APP_ROOT"/. "public/$APP/"
+
+            # Adaptar referencias absolutas habituales al subdirectorio de GitHub Pages.
+            if [[ -f "public/$APP/index.html" ]]; then
+              sed -i \
+                -e 's|src="/|src="./|g' \
+                -e "s|src='/|src='./|g" \
+                -e 's|href="/|href="./|g' \
+                -e "s|href='/|href='./|g" \
+                "public/$APP/index.html"
+            else
+              echo "No se ha podido copiar el index.html de $APP; se omite." >&2
+              rm -rf "public/$APP" temp app.zip
+              continue
+            fi
+
+            cat >> public/index.html <<EOF
               <a class="card" href="./$APP/">
                 <div>
                   <div class="title">$APP</div>
@@ -113,10 +182,18 @@ jobs:
                 <div class="meta">$TAG · $DATE</div>
               </a>
           EOF
-            fi
-          done
 
+            INSTALLED=$((INSTALLED + 1))
+            rm -rf temp app.zip
+          done < "$REPOS_FILE"
+
+          rm -f "$REPOS_FILE"
           echo "</div></body></html>" >> public/index.html
+          echo "Aplicaciones instaladas: $INSTALLED"
+
+          if (( INSTALLED == 0 )); then
+            echo "Aviso: no se ha instalado ninguna aplicación. Revisa las releases y los nombres de sus ZIP." >&2
+          fi
 
       - name: Configurar GitHub Pages
         uses: actions/configure-pages@v5
